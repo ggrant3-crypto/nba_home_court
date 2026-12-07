@@ -1,0 +1,728 @@
+---
+title: "Is NBA Home-Court Advantage Disappearing?"
+subtitle: "Home-court advantage, the 2020 bubble, and back-to-backs in NBA games data"
+author: Griffin Grant
+format: gfm
+execute:
+  warning: false
+  message: false
+jupyter: python3
+---
+
+# Introduction
+
+Every sports fan has heard that home-court advantage matters. The home team sleeps in its own bed, doesn't travel, and has 18,000 people yelling for it. But how big is that advantage in the NBA, and is it still as big as it used to be?
+
+The 2019-20 season handed us a natural experiment. After COVID shut the league down in March 2020, the season finished in the "bubble" at Disney World in Orlando. Nobody traveled and there were no fans, but one team was still listed as the "home" team. If home-court advantage is mostly about the crowd and travel, it should mostly disappear in the bubble.
+
+The second half of this project looks at the other side of travel: **back-to-backs**, which are games played the day after another game. If being rested matters, teams on the second night of a back-to-back should win less often.
+
+So this project asks two questions:
+
+1. **Is home-court advantage shrinking, and what happened when the fans went away?**
+2. **How much does playing on a back-to-back hurt a team, and has the NBA been scheduling fewer of them?**
+
+# The Data
+
+The data comes from the [NBA games data](https://www.kaggle.com/datasets/nathanlauga/nba-games) set on Kaggle by Nathan Lauga, which was collected from the NBA stats website. The Kaggle page says it covers 2004 to 2020, but the current version runs from October 2003 through December 2022. I use three of its files:
+
+| File | What's in it |
+|---|---|
+| `games.csv` | One row per game: date, home and away team IDs, points, shooting stats, and whether the home team won |
+| `teams.csv` | One row per team: team ID, abbreviation, city, nickname, arena |
+| `ranking.csv` | Daily standings for every team, including home and road records stored as text like `"25-16"` |
+
+To run this yourself, download the dataset from Kaggle and put those three CSV files in a `data/` folder next to this file.
+
+```{python}
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+import statsmodels.api as sm
+
+sns.set_theme(style="whitegrid")
+pd.set_option("display.max_columns", 30)
+```
+
+```{python}
+#| include: false
+# Show data frames as Markdown tables so they look clean on GitHub
+ip = get_ipython()
+ip.display_formatter.formatters["text/markdown"].for_type(
+    pd.DataFrame, lambda df: df.to_markdown()
+)
+```
+
+I'm using relative paths (`data/...`), so the code works on any computer as long as the data folder is next to this file.
+
+```{python}
+games = pd.read_csv("data/games.csv")
+teams = pd.read_csv("data/teams.csv")
+ranking = pd.read_csv("data/ranking.csv")
+
+print("games:", games.shape)
+print("teams:", teams.shape)
+print("ranking:", ranking.shape)
+```
+
+```{python}
+games.head()
+```
+
+Each row is a game, with the home team's stats in the `_home` columns and the visiting team's stats in the `_away` columns. `HOME_TEAM_WINS` is 1 if the home team won and 0 if it lost.
+
+## Cleaning the games
+
+First, some housekeeping. The file has a few games listed twice and a few games with no score, so I drop those. Then I turn the date column, which is read in as text, into a real date.
+
+```{python}
+print("Rows before cleaning:", len(games))
+
+games = games.drop_duplicates(subset="GAME_ID")
+games = games.dropna(subset=["PTS_home", "PTS_away"])
+games["GAME_DATE_EST"] = pd.to_datetime(games["GAME_DATE_EST"])
+
+print("Rows after cleaning:", len(games))
+print("Dates run from", games["GAME_DATE_EST"].min().date(), "to", games["GAME_DATE_EST"].max().date())
+```
+
+### Using strings to find the type of game
+
+The file mixes preseason, regular season, and playoff games together, and there's no column that says which is which. The game type is hidden inside the `GAME_ID`, though: the NBA starts every game ID with a digit for the type of game (1 = preseason, 2 = regular season, 4 = playoffs, 5 = play-in). I turn the ID into a string and grab its first character.
+
+```{python}
+games["game_type_code"] = games["GAME_ID"].astype("int64").astype(str).str[0]
+
+game_type_names = {
+    "1": "Preseason",
+    "2": "Regular Season",
+    "3": "All-Star",
+    "4": "Playoffs",
+    "5": "Play-In",
+}
+games["game_type"] = games["game_type_code"].map(game_type_names)
+
+games["game_type"].value_counts()
+```
+
+I'll keep regular season and playoff games only. Preseason games don't count, and teams often rest their best players in them.
+
+I also build a season label that's easier to read. `SEASON` is the year the season started, so 2019 means the 2019-20 season.
+
+```{python}
+games = games[games["game_type"].isin(["Regular Season", "Playoffs"])].copy()
+
+games["season_label"] = (
+    games["SEASON"].astype(str) + "-" + (games["SEASON"] + 1).astype(str).str[-2:]
+)
+games[["SEASON", "season_label"]].drop_duplicates().head()
+```
+
+### Dropping seasons that aren't finished
+
+A normal NBA regular season has 1,230 games. Three seasons were shorter (the 2011-12 lockout and the two COVID seasons), but they still had close to 1,000 games. A season with far fewer games than that hasn't finished in the data, so I drop it rather than compare half a season to full ones.
+
+```{python}
+games_per_season = (
+    games[games["game_type"] == "Regular Season"]
+    .groupby("SEASON")
+    .size()
+)
+games_per_season
+```
+
+```{python}
+full_seasons = games_per_season[games_per_season >= 900].index
+dropped = [int(s) for s in games["SEASON"].unique() if s not in full_seasons]
+print("Seasons dropped as incomplete:", sorted(dropped))
+
+games = games[games["SEASON"].isin(full_seasons)].copy()
+```
+
+### Merging in team names
+
+`games.csv` only has team ID numbers, which are hard to read. `teams.csv` has the abbreviation for each ID, so I merge it in twice: once for the home team and once for the visitors. This is a **left join**, because I want to keep every game even if a team ID didn't match.
+
+```{python}
+team_names = teams[["TEAM_ID", "ABBREVIATION", "CITY", "NICKNAME"]].copy()
+team_names["team_name"] = team_names["CITY"] + " " + team_names["NICKNAME"]
+
+games = pd.merge(
+    left=games,
+    right=team_names[["TEAM_ID", "ABBREVIATION"]].rename(
+        columns={"TEAM_ID": "HOME_TEAM_ID", "ABBREVIATION": "home_team"}
+    ),
+    on="HOME_TEAM_ID",
+    how="left",
+)
+
+games = pd.merge(
+    left=games,
+    right=team_names[["TEAM_ID", "ABBREVIATION"]].rename(
+        columns={"TEAM_ID": "VISITOR_TEAM_ID", "ABBREVIATION": "away_team"}
+    ),
+    on="VISITOR_TEAM_ID",
+    how="left",
+)
+
+print("Games missing a home team name:", games["home_team"].isna().sum())
+print("Games missing an away team name:", games["away_team"].isna().sum())
+games[["GAME_DATE_EST", "season_label", "game_type", "away_team", "home_team", "PTS_away", "PTS_home"]].head()
+```
+
+`teams.csv` uses each franchise's current abbreviation, so the New Jersey Nets show up as `BKN` and the Seattle SuperSonics show up as `OKC`. That's fine here because a franchise keeps the same team ID when it moves.
+
+Finally, I add the home team's point margin and split out the regular season, which is what most of the analysis uses.
+
+```{python}
+games["home_margin"] = games["PTS_home"] - games["PTS_away"]
+regular = games[games["game_type"] == "Regular Season"].copy()
+
+print("Regular season games:", len(regular))
+print("Playoff games:", (games["game_type"] == "Playoffs").sum())
+```
+
+# Part 1: Is Home-Court Advantage Shrinking?
+
+## Home win percentage by season
+
+With `groupby()` I can get the home team's winning percentage and average margin for every season. If there were no home-court advantage at all, home teams would win 50% of the time.
+
+```{python}
+home_by_season = (
+    regular
+    .groupby(["SEASON", "season_label"])
+    .agg(
+        games=("GAME_ID", "count"),
+        home_wins=("HOME_TEAM_WINS", "sum"),
+        home_win_pct=("HOME_TEAM_WINS", "mean"),
+        avg_home_margin=("home_margin", "mean"),
+    )
+    .reset_index()
+)
+home_by_season.round(3)
+```
+
+Any one season is a sample, so I want a margin of error for each season's home win percentage. I pre-allocate two columns and then loop over the seasons to fill in a 95% confidence interval for each one, using the normal approximation for a proportion.
+
+```{python}
+home_by_season["ci_low"] = None
+home_by_season["ci_high"] = None
+
+for i, row in home_by_season.iterrows():
+    p = row["home_win_pct"]
+    n = row["games"]
+    standard_error = np.sqrt(p * (1 - p) / n)
+    home_by_season.loc[i, "ci_low"] = p - 1.96 * standard_error
+    home_by_season.loc[i, "ci_high"] = p + 1.96 * standard_error
+
+home_by_season[["ci_low", "ci_high"]] = home_by_season[["ci_low", "ci_high"]].astype(float)
+home_by_season[["season_label", "games", "home_win_pct", "ci_low", "ci_high"]].round(3)
+```
+
+```{python}
+fig, ax = plt.subplots(figsize=(11, 5))
+
+ax.fill_between(
+    home_by_season["season_label"],
+    home_by_season["ci_low"],
+    home_by_season["ci_high"],
+    alpha=0.2,
+    label="95% confidence interval",
+)
+ax.plot(
+    home_by_season["season_label"],
+    home_by_season["home_win_pct"],
+    marker="o",
+    linewidth=2,
+    label="Home win %",
+)
+ax.axhline(0.5, color="gray", linestyle="--", label="No advantage (50%)")
+
+ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda y, _: f"{y:.0%}"))
+ax.set_title("Home Team Win Percentage by Season (Regular Season)")
+ax.set_xlabel("Season")
+ax.set_ylabel("Home win %")
+ax.tick_params(axis="x", rotation=45)
+ax.legend(loc="lower left")
+plt.tight_layout()
+plt.show()
+```
+
+Home teams won about 60% of their games in almost every season through 2012-13. After that, the number slipped into the high 50s, and in the last three seasons it fell to about 54-55%. For most of the early seasons, the confidence interval doesn't overlap the confidence intervals of the last three seasons, so the drop is bigger than normal year-to-year noise.
+
+## Home and away scoring
+
+Another way to see the advantage is points. The table below is wide, with one column for home points and one for away points. To plot both lines with seaborn, I **melt** it into a long format with one row per season per side.
+
+```{python}
+points_wide = (
+    regular
+    .groupby("season_label")[["PTS_home", "PTS_away"]]
+    .mean()
+    .reset_index()
+)
+
+points_long = points_wide.melt(
+    id_vars="season_label",
+    var_name="side",
+    value_name="avg_points",
+)
+points_long["side"] = points_long["side"].str.replace("PTS_", "").str.title()
+
+points_long.head().round(1)
+```
+
+```{python}
+fig, ax = plt.subplots(figsize=(11, 5))
+sns.lineplot(data=points_long, x="season_label", y="avg_points", hue="side", marker="o", ax=ax)
+ax.set_title("Average Points Scored by Home and Away Teams")
+ax.set_xlabel("Season")
+ax.set_ylabel("Average points per game")
+ax.tick_params(axis="x", rotation=45)
+ax.legend(title="")
+plt.tight_layout()
+plt.show()
+```
+
+Both lines climb over time because the league as a whole scores a lot more than it used to. The gap between them is what matters for home court. Home teams outscored visitors by about 3 to 3.5 points a game in the 2000s, but by only about 2 points in 2019-20, under 1 point in 2020-21, and 1.7 points in 2021-22.
+
+## Regular season vs. playoffs
+
+Is home court worth more in the playoffs, when the crowds are loudest? A **pivot table** puts seasons on the rows and the type of game on the columns.
+
+```{python}
+type_table = games.pivot_table(
+    index="season_label",
+    columns="game_type",
+    values="HOME_TEAM_WINS",
+    aggfunc="mean",
+).round(3)
+
+type_table.columns.name = None
+type_table
+```
+
+```{python}
+print("All seasons combined:")
+games.groupby("game_type")["HOME_TEAM_WINS"].agg(["mean", "count"]).round(3)
+```
+
+Home teams win more often in the playoffs (63% vs. 59%), but some of that isn't the crowd. In a playoff series, the better team gets the extra home games, so the home team is usually the stronger team. The 2019-20 playoffs are the exception: they were all played in the bubble, and the "home" team won less than half the time.
+
+## The bubble: what happens with no fans?
+
+The 2019-20 season restarted on July 30, 2020, inside the Orlando bubble. Every game from that date on was played on a neutral court with no fans. I use that date to split the season, and compare both halves to every other season in the data.
+
+```{python}
+bubble_start = pd.Timestamp("2020-07-30")
+
+def label_setting(row):
+    if row["SEASON"] == 2019 and row["GAME_DATE_EST"] >= bubble_start:
+        return "2020 bubble (no fans)"
+    elif row["SEASON"] == 2019:
+        return "2019-20 before shutdown"
+    else:
+        return "All other seasons"
+
+games["setting"] = games.apply(label_setting, axis=1)
+
+bubble_compare = (
+    games
+    .groupby("setting")
+    .agg(
+        games=("GAME_ID", "count"),
+        home_win_pct=("HOME_TEAM_WINS", "mean"),
+        avg_home_margin=("home_margin", "mean"),
+    )
+    .reindex(["All other seasons", "2019-20 before shutdown", "2020 bubble (no fans)"])
+)
+bubble_compare.round(3)
+```
+
+```{python}
+fig, ax = plt.subplots(figsize=(8, 5))
+bars = ax.bar(bubble_compare.index, bubble_compare["home_win_pct"], color=["#4C72B0", "#4C72B0", "#C44E52"])
+ax.axhline(0.5, color="gray", linestyle="--")
+
+for bar, pct, n in zip(bars, bubble_compare["home_win_pct"], bubble_compare["games"]):
+    ax.annotate(
+        f"{pct:.1%}\n({n} games)",
+        xy=(bar.get_x() + bar.get_width() / 2, pct),
+        xytext=(0, 4),
+        textcoords="offset points",
+        ha="center",
+        fontweight="bold",
+    )
+
+ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda y, _: f"{y:.0%}"))
+ax.set_ylim(0.4, 0.68)
+ax.set_title("Home Win % With and Without Fans")
+ax.set_ylabel("Home win %")
+plt.tight_layout()
+plt.show()
+```
+
+The bubble only had a couple hundred games, so its margin of error is wide. I check it with the same confidence interval formula as before.
+
+```{python}
+p = bubble_compare.loc["2020 bubble (no fans)", "home_win_pct"]
+n = bubble_compare.loc["2020 bubble (no fans)", "games"]
+margin = 1.96 * np.sqrt(p * (1 - p) / n)
+print(f"Bubble home win %: {p:.1%}, 95% CI from {p - margin:.1%} to {p + margin:.1%}")
+```
+
+With no fans and no travel, the "home" team won 52% of the time and its average margin was cut by more than half. The confidence interval includes 50%, so the bubble looks like no home-court advantage at all. That fits the idea that fans and travel are what create it.
+
+The surprise is what came after. In 2020-21, most arenas had few or no fans, and the home win rate stayed low (54.4%). In 2021-22, the crowds were back, but home teams still won only 54.4%. The decline also started before COVID: the 2019-20 season was already at 55.1% before the shutdown. So the bubble shows what happens without fans, but it doesn't explain the long-term drop on its own.
+
+## Which teams have the biggest home-court edge?
+
+`ranking.csv` has every team's home and road record, but they're stored as text like `"25-16"`. To do math with them, I **split the strings** on the dash into separate win and loss columns.
+
+The file has one row per team per day, so first I keep only each team's last row of each regular season, which is its final record. `SEASON_ID` puts the type of season in front of the year (`22019` is the 2019-20 regular season), so I use strings again to pull those apart.
+
+```{python}
+ranking["STANDINGSDATE"] = pd.to_datetime(ranking["STANDINGSDATE"])
+ranking["season_type"] = ranking["SEASON_ID"].astype(str).str[0]
+ranking["SEASON"] = ranking["SEASON_ID"].astype(str).str[1:].astype(int)
+
+final_standings = (
+    ranking[(ranking["season_type"] == "2") & (ranking["SEASON"].isin(full_seasons))]
+    .sort_values("STANDINGSDATE")
+    .drop_duplicates(subset=["TEAM_ID", "SEASON"], keep="last")
+    .copy()
+)
+
+final_standings[["home_w", "home_l"]] = final_standings["HOME_RECORD"].str.split("-", expand=True).astype(int)
+final_standings[["road_w", "road_l"]] = final_standings["ROAD_RECORD"].str.split("-", expand=True).astype(int)
+
+final_standings["home_pct"] = final_standings["home_w"] / (final_standings["home_w"] + final_standings["home_l"])
+final_standings["road_pct"] = final_standings["road_w"] / (final_standings["road_w"] + final_standings["road_l"])
+final_standings["home_road_gap"] = final_standings["home_pct"] - final_standings["road_pct"]
+
+final_standings[["SEASON", "TEAM", "HOME_RECORD", "home_w", "home_l", "ROAD_RECORD", "home_road_gap"]].head()
+```
+
+As a check on my cleaning, the league-wide home win percentage from the standings should match what I calculated from `games.csv`.
+
+```{python}
+check = (
+    final_standings
+    .groupby("SEASON")[["home_w", "home_l"]]
+    .sum()
+    .assign(standings_home_pct=lambda d: d["home_w"] / (d["home_w"] + d["home_l"]))
+    .reset_index()
+    .merge(home_by_season[["SEASON", "home_win_pct"]], on="SEASON", how="inner")
+)
+check["difference"] = (check["standings_home_pct"] - check["home_win_pct"]).abs()
+print("Largest difference between the two sources:", round(check["difference"].max(), 4))
+```
+
+Now I average each franchise's home-minus-road gap across all seasons. Team names in the standings change when a team moves (New Jersey became Brooklyn), so I group by `TEAM_ID` and merge in the current name from `teams.csv`.
+
+```{python}
+team_gap = (
+    final_standings
+    .groupby("TEAM_ID")
+    .agg(
+        seasons=("SEASON", "count"),
+        avg_home_pct=("home_pct", "mean"),
+        avg_road_pct=("road_pct", "mean"),
+        avg_gap=("home_road_gap", "mean"),
+    )
+    .reset_index()
+    .merge(team_names[["TEAM_ID", "team_name"]], on="TEAM_ID", how="left")
+    .sort_values("avg_gap", ascending=False)
+)
+
+team_gap.head(10).round(3)
+```
+
+```{python}
+fig, ax = plt.subplots(figsize=(8, 9))
+sns.barplot(data=team_gap, y="team_name", x="avg_gap", color="#4C72B0", ax=ax)
+ax.axvline(team_gap["avg_gap"].mean(), color="#C44E52", linestyle="--", label="League average")
+ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda x, _: f"{x:.0%}"))
+ax.set_title("Home Win % Minus Road Win %, Averaged Across Seasons")
+ax.set_xlabel("Home-road gap")
+ax.set_ylabel("")
+ax.legend()
+plt.tight_layout()
+plt.show()
+```
+
+Utah and Denver have the biggest home-court edge in the league. They're also the two teams that play at high altitude (Salt Lake City and Denver are both over 4,000 feet), where visiting players get tired faster. Every team does better at home than on the road, though. Phoenix has the smallest gap, and it still wins about 12 percentage points more often at home.
+
+# Part 2: Back-to-Backs and Rest
+
+## Building a game log for each team
+
+To know how much rest a team had, I need each team's games in order. Right now each row is a game with two teams in it. I build one table of games from the home team's point of view and one from the visitor's point of view, then **concatenate** them into a single game log with one row per team per game.
+
+```{python}
+keep_cols = ["GAME_ID", "GAME_DATE_EST", "SEASON", "HOME_TEAM_ID", "VISITOR_TEAM_ID", "PTS_home", "PTS_away", "HOME_TEAM_WINS"]
+
+home_rows = regular[keep_cols].rename(columns={
+    "HOME_TEAM_ID": "team_id", "VISITOR_TEAM_ID": "opp_id",
+    "PTS_home": "pts", "PTS_away": "opp_pts",
+})
+home_rows["home"] = 1
+home_rows["win"] = home_rows["HOME_TEAM_WINS"]
+
+away_rows = regular[keep_cols].rename(columns={
+    "VISITOR_TEAM_ID": "team_id", "HOME_TEAM_ID": "opp_id",
+    "PTS_away": "pts", "PTS_home": "opp_pts",
+})
+away_rows["home"] = 0
+away_rows["win"] = 1 - away_rows["HOME_TEAM_WINS"]
+
+team_games = pd.concat([home_rows, away_rows], axis=0, ignore_index=True).drop(columns="HOME_TEAM_WINS")
+
+print("Games:", len(regular), "-> team-games:", len(team_games))
+team_games.head()
+```
+
+## Counting days of rest
+
+Now the date work. I sort each team's games by date, and `diff()` gives the time since that team's previous game. A difference of 1 day means the team played yesterday, so that game is the second night of a back-to-back (0 days of rest). The first game of each season has no previous game, so it gets no rest value.
+
+```{python}
+team_games = team_games.sort_values(["team_id", "GAME_DATE_EST"])
+
+team_games["days_since_last"] = (
+    team_games
+    .groupby(["team_id", "SEASON"])["GAME_DATE_EST"]
+    .diff()
+    .dt.days
+)
+team_games["rest_days"] = team_games["days_since_last"] - 1
+
+team_games["rest_group"] = pd.cut(
+    team_games["rest_days"],
+    bins=[-1, 0, 1, 2, np.inf],
+    labels=["0 (back-to-back)", "1 day", "2 days", "3+ days"],
+)
+
+team_games["rest_group"].value_counts().sort_index()
+```
+
+## Win percentage by rest
+
+```{python}
+team_games["margin"] = team_games["pts"] - team_games["opp_pts"]
+
+rest_summary = (
+    team_games
+    .dropna(subset=["rest_group"])
+    .groupby("rest_group", observed=True)
+    .agg(team_games=("win", "count"), win_pct=("win", "mean"), avg_margin=("margin", "mean"))
+)
+rest_summary.round(3)
+```
+
+Teams on the second night of a back-to-back win only 44% of the time and lose by 2 points on average. One day of rest brings them back to slightly above 50%, and extra days beyond that barely add anything.
+
+Every game has a winner and a loser, so the overall win percentage is exactly 50%. What matters is how a tired team does **against** its opponent, and that depends on the opponent's rest too. I **merge** the game log with itself on `GAME_ID` to bring in the opponent's rest, then **pivot** it into a grid of my rest vs. their rest.
+
+```{python}
+opp_rest = team_games[["GAME_ID", "team_id", "rest_group", "rest_days"]].rename(columns={
+    "team_id": "opp_id", "rest_group": "opp_rest_group", "rest_days": "opp_rest_days",
+})
+
+team_games = pd.merge(
+    left=team_games,
+    right=opp_rest,
+    on=["GAME_ID", "opp_id"],
+    how="left",
+)
+
+rest_grid = team_games.pivot_table(
+    index="rest_group",
+    columns="opp_rest_group",
+    values="win",
+    aggfunc="mean",
+    observed=True,
+)
+rest_grid.index.name = "Team's rest"
+rest_grid.columns.name = "Opponent's rest"
+rest_grid.round(3)
+```
+
+```{python}
+fig, ax = plt.subplots(figsize=(8, 6))
+sns.heatmap(
+    rest_grid, annot=True, fmt=".1%", cmap="RdBu", center=0.5,
+    cbar_kws={"label": "Win %"}, ax=ax,
+)
+ax.set_title("Win % by Team's Rest vs. Opponent's Rest")
+plt.tight_layout()
+plt.show()
+```
+
+The diagonal is exactly 50%, which is a good check: when both teams have the same rest, one wins and the other loses. The real story is the top row. A team on a back-to-back facing a rested opponent wins only about 40-43% of the time. When both teams are tired, it's an even game again.
+
+## The back-to-back penalty for home and away teams
+
+Being on a back-to-back and playing on the road often go together, since the second game of a back-to-back is frequently in a different city. To separate the two, I go back to one row per game and attach each team's rest with two more merges: one for the home team and one for the visitors.
+
+```{python}
+rest_lookup = team_games[["GAME_ID", "team_id", "rest_days"]]
+
+game_level = pd.merge(
+    left=regular,
+    right=rest_lookup.rename(columns={"team_id": "HOME_TEAM_ID", "rest_days": "home_rest"}),
+    on=["GAME_ID", "HOME_TEAM_ID"],
+    how="left",
+)
+game_level = pd.merge(
+    left=game_level,
+    right=rest_lookup.rename(columns={"team_id": "VISITOR_TEAM_ID", "rest_days": "away_rest"}),
+    on=["GAME_ID", "VISITOR_TEAM_ID"],
+    how="left",
+)
+game_level = game_level.dropna(subset=["home_rest", "away_rest"]).copy()
+
+game_level["home_b2b"] = (game_level["home_rest"] == 0).astype(int)
+game_level["away_b2b"] = (game_level["away_rest"] == 0).astype(int)
+
+b2b_table = (
+    game_level
+    .groupby(["home_b2b", "away_b2b"])
+    .agg(games=("GAME_ID", "count"), home_win_pct=("HOME_TEAM_WINS", "mean"))
+    .reset_index()
+)
+b2b_table["home_b2b"] = b2b_table["home_b2b"].map({0: "Rested", 1: "Back-to-back"})
+b2b_table["away_b2b"] = b2b_table["away_b2b"].map({0: "Rested", 1: "Back-to-back"})
+b2b_table.columns = ["Home team", "Visitors", "Games", "Home win %"]
+b2b_table.round(3)
+```
+
+Visitors are on the second night of a back-to-back about twice as often as home teams (count the games in each row). That's because the second game often means a flight to a new city.
+
+To put numbers on it, I fit a logistic regression with `statsmodels`: the outcome is whether the home team won, and the predictors are whether each team was on a back-to-back.
+
+```{python}
+X = sm.add_constant(game_level[["home_b2b", "away_b2b"]])
+y = game_level["HOME_TEAM_WINS"]
+
+b2b_model = sm.Logit(y, X).fit(disp=False)
+print(b2b_model.summary2().tables[1].round(3))
+```
+
+Logistic regression coefficients are in log-odds, which are hard to read, so I turn the model's predictions into win probabilities for each situation.
+
+```{python}
+scenarios = pd.DataFrame({
+    "const": 1.0,
+    "home_b2b": [0, 1, 0, 1],
+    "away_b2b": [0, 0, 1, 1],
+})
+scenarios["predicted_home_win_pct"] = b2b_model.predict(scenarios[["const", "home_b2b", "away_b2b"]])
+scenarios["situation"] = [
+    "Neither team on a back-to-back",
+    "Only the home team on a back-to-back",
+    "Only the visitors on a back-to-back",
+    "Both teams on a back-to-back",
+]
+scenarios[["situation", "predicted_home_win_pct"]].round(3)
+```
+
+When nobody is on a back-to-back, home teams win about 58% of the time. A back-to-back for the home team drops that to 53%, which wipes out most of its home-court advantage. A back-to-back for the visitors pushes the home team up to 63%. Both effects are statistically significant (p < 0.001), and they're about the same size, roughly 5 percentage points each way.
+
+## Has the penalty changed, and is the NBA scheduling fewer back-to-backs?
+
+To see how this changes over time, I loop over the seasons, fit the same model to each one, and store the results in a pre-allocated data frame. For each season I save the predicted home win percentage when nobody is on a back-to-back (the "pure" home-court advantage) and how many percentage points a back-to-back costs the home team.
+
+```{python}
+seasons = sorted(game_level["SEASON"].unique())
+
+season_models = pd.DataFrame({
+    "SEASON": seasons,
+    "base_home_win_pct": [None] * len(seasons),
+    "home_b2b_cost": [None] * len(seasons),
+})
+
+for season in seasons:
+    season_data = game_level[game_level["SEASON"] == season]
+    X_s = sm.add_constant(season_data[["home_b2b", "away_b2b"]])
+    model = sm.Logit(season_data["HOME_TEAM_WINS"], X_s).fit(disp=False)
+
+    rested = model.predict(pd.DataFrame({"const": [1.0], "home_b2b": [0], "away_b2b": [0]}))[0]
+    tired = model.predict(pd.DataFrame({"const": [1.0], "home_b2b": [1], "away_b2b": [0]}))[0]
+
+    season_models.loc[season_models["SEASON"] == season, "base_home_win_pct"] = rested
+    season_models.loc[season_models["SEASON"] == season, "home_b2b_cost"] = rested - tired
+
+season_models[["base_home_win_pct", "home_b2b_cost"]] = season_models[["base_home_win_pct", "home_b2b_cost"]].astype(float)
+season_models.round(3)
+```
+
+Two things stand out. First, the home win percentage with **nobody** on a back-to-back also falls over time, from around 60% in the 2000s to around 55% recently. So the decline in home-court advantage isn't only about schedules. Second, the cost of a back-to-back bounces around a lot from season to season, because each season has only a couple hundred games where the home team is on a back-to-back. The pooled model above is the more reliable number.
+
+Next, how many back-to-backs does a team play per season? A list comprehension gets the average for each season. Three seasons were shortened, so I scale every season to 82 games to compare them fairly.
+
+```{python}
+team_games["is_b2b"] = (team_games["rest_days"] == 0).astype(int)
+
+b2b_per_82 = [
+    team_games.loc[team_games["SEASON"] == s, "is_b2b"].mean() * 82
+    for s in seasons
+]
+
+b2b_trend = pd.DataFrame({"SEASON": seasons, "b2b_per_82_games": b2b_per_82})
+b2b_trend = b2b_trend.merge(home_by_season[["SEASON", "season_label"]], on="SEASON", how="left")
+b2b_trend.round(1)
+```
+
+```{python}
+fig, ax = plt.subplots(figsize=(11, 5))
+ax.bar(b2b_trend["season_label"], b2b_trend["b2b_per_82_games"], color="#4C72B0")
+ax.set_title("Back-to-Backs per Team per 82 Games")
+ax.set_xlabel("Season")
+ax.set_ylabel("Back-to-back games")
+ax.tick_params(axis="x", rotation=45)
+plt.tight_layout()
+plt.show()
+```
+
+For most of the 2000s, teams played about 20 back-to-backs per 82 games. The 2011-12 lockout season jumps to 25 because the league squeezed 66 games into four months. Starting around 2015-16, the number falls steadily, to about 12 by 2019-20, as the league changed its schedule to cut back-to-backs. The COVID-shortened 2020-21 season pushed it back up for a year.
+
+## Day of the week
+
+One last date question: does the home team do better on certain days? I use `.dt.day_name()` to get the day of each game.
+
+```{python}
+regular["day_of_week"] = regular["GAME_DATE_EST"].dt.day_name()
+day_order = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+day_summary = (
+    regular
+    .groupby("day_of_week")
+    .agg(games=("GAME_ID", "count"), home_win_pct=("HOME_TEAM_WINS", "mean"))
+    .reindex(day_order)
+)
+day_summary.round(3)
+```
+
+Wednesday and Friday are the busiest nights, but the home win percentage barely changes by day: everything falls between about 58% and 60%. The day of the week doesn't matter for home court.
+
+# Conclusion
+
+**Is home-court advantage shrinking?** Yes. Home teams won about 60% of regular season games through the early 2010s, and only about 54-55% in the last three full seasons in the data. Their average margin shrank from more than 3 points to under 2.
+
+**What happened when the fans went away?** In the 2020 bubble, with no fans and no travel, the "home" team won 52% of the time, which is statistically the same as a coin flip. That's strong evidence that the crowd and travel are what create home-court advantage. But the advantage was already falling before COVID, and it didn't come back when fans returned in 2021-22. So something besides the crowd has changed too.
+
+**How much do back-to-backs hurt?** A lot. A team on the second night of a back-to-back wins only 44% of the time, and only about 40% against a rested opponent. In the logistic regression, a back-to-back moves the home team's chances by about 5 percentage points in either direction, which is almost as big as home-court advantage itself.
+
+**Is the NBA scheduling fewer back-to-backs?** Yes. Teams went from about 20 back-to-backs per 82 games to about 12-14. Visitors are more likely to be on a back-to-back than home teams, so fewer back-to-backs means fewer tired road teams, which could be part of why home teams win less often now. But it can't be the whole story, because the home win percentage with nobody on a back-to-back fell too.
+
+**Limitations.** This only looks at wins and points, not why players perform differently at home. The 2020-21 season had a mix of empty and partly full arenas, and this data doesn't say which games had fans. Other things changed over these years too, like the rise of the three-pointer, which makes games more random and could shrink any team's edge. A next step would be to add attendance data for each game to see exactly how much a crowd is worth.
+
+# How to Run This Project
+
+1. Download the [NBA games data](https://www.kaggle.com/datasets/nathanlauga/nba-games) from Kaggle and put `games.csv`, `teams.csv`, and `ranking.csv` in a `data/` folder.
+2. Install the packages: `pip install -r requirements.txt`
+3. Open the folder in VS Code with the Python, Jupyter, and Quarto extensions installed. You can run each code cell with **Run Cell**.
+4. To rebuild this README, install [Quarto](https://quarto.org) and run `quarto render readme.qmd` in the terminal.

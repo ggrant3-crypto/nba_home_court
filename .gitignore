@@ -1,0 +1,11 @@
+# Big Kaggle files this project doesn't use
+data/games_details.csv
+data/players.csv
+
+# Python and editor clutter
+__pycache__/
+.ipynb_checkpoints/
+.DS_Store
+.venv/
+venv/
+.quarto/
